@@ -1,18 +1,22 @@
 mod btree;
+mod buffer;
 mod page;
 pub mod pager;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
+use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 
 use btree::{find_leaf, insert, read_database_page};
+use buffer::BufferPool;
 use page::{decode_metadata, encode_leaf, encode_metadata, Node};
 use pager::{PageId, Pager};
 
 const METADATA_PAGE: PageId = PageId(0);
+const DEFAULT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 #[derive(Debug)]
 pub enum DbError {
@@ -42,37 +46,56 @@ impl std::error::Error for DbError {
 }
 
 pub struct Database {
-    // The pager moves its file cursor even during reads.
-    pager: RefCell<Pager>,
+    // Reads update the cache even through a shared database reference.
+    pool: RefCell<BufferPool>,
     root: PageId,
 }
 
 impl Database {
     pub fn create(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        let mut pager = Pager::create(path)?;
-        let metadata = pager.allocate_page()?;
-        let root = pager.allocate_page()?;
-        pager.write_page(root, &encode_leaf(&[], METADATA_PAGE))?;
-        pager.write_page(metadata, &encode_metadata(root))?;
-        pager.sync()?;
+        Self::create_with_cache_capacity(path, DEFAULT_CACHE_CAPACITY)
+    }
+
+    pub fn create_with_cache_capacity(
+        path: impl AsRef<Path>,
+        capacity: NonZeroUsize,
+    ) -> Result<Self, DbError> {
+        let mut pool = BufferPool::new(Pager::create(path)?, capacity);
+        let metadata = pool.allocate_page()?;
+        let root = pool.allocate_page()?;
+        pool.write_page(root, &encode_leaf(&[], METADATA_PAGE))?;
+        pool.write_page(metadata, &encode_metadata(root))?;
+        pool.flush()?;
         Ok(Self {
-            pager: RefCell::new(pager),
+            pool: RefCell::new(pool),
             root,
         })
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
-        let mut pager = Pager::open(path)?;
-        let root = decode_metadata(&read_database_page(&mut pager, METADATA_PAGE)?)?;
-        Node::decode(&read_database_page(&mut pager, root)?)?;
+        Self::open_with_cache_capacity(path, DEFAULT_CACHE_CAPACITY)
+    }
+
+    pub fn open_with_cache_capacity(
+        path: impl AsRef<Path>,
+        capacity: NonZeroUsize,
+    ) -> Result<Self, DbError> {
+        let mut pool = BufferPool::new(Pager::open(path)?, capacity);
+        let root = decode_metadata(&read_database_page(&mut pool, METADATA_PAGE)?)?;
+        Node::decode(&read_database_page(&mut pool, root)?)?;
         Ok(Self {
-            pager: RefCell::new(pager),
+            pool: RefCell::new(pool),
             root,
         })
     }
 
+    /// Writes cached changes and syncs the file. Multi-page changes are not yet crash-atomic.
+    pub fn flush(&mut self) -> Result<(), DbError> {
+        Ok(self.pool.get_mut().flush()?)
+    }
+
     pub fn get(&self, key: u64) -> Result<Option<u64>, DbError> {
-        let leaf = find_leaf(&mut self.pager.borrow_mut(), self.root, key)?.leaf;
+        let leaf = find_leaf(&mut self.pool.borrow_mut(), self.root, key)?.leaf;
         Ok(leaf
             .entries
             .binary_search_by_key(&key, |entry| entry.0)
@@ -86,7 +109,7 @@ impl Database {
             Bound::Included(key) | Bound::Excluded(key) => key,
             Bound::Unbounded => u64::MIN,
         };
-        let position = find_leaf(&mut self.pager.borrow_mut(), self.root, key)?;
+        let position = find_leaf(&mut self.pool.borrow_mut(), self.root, key)?;
         let index = position.leaf.entries.partition_point(|entry| match start {
             Bound::Included(key) => entry.0 < key,
             Bound::Excluded(key) => entry.0 <= key,
@@ -107,13 +130,20 @@ impl Database {
     }
 
     pub fn put(&mut self, key: u64, value: u64) -> Result<(), DbError> {
-        self.root = insert(self.pager.get_mut(), self.root, key, value)?;
+        self.root = insert(self.pool.get_mut(), self.root, key, value)?;
         Ok(())
     }
 
     /// Removes a key and returns whether it was present.
     pub fn delete(&mut self, key: u64) -> Result<bool, DbError> {
-        Ok(btree::delete(self.pager.get_mut(), self.root, key)?)
+        Ok(btree::delete(self.pool.get_mut(), self.root, key)?)
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // Drop cannot report I/O failures. Call flush when the result matters.
+        let _ = self.pool.get_mut().flush();
     }
 }
 
@@ -135,7 +165,7 @@ impl Scan<'_> {
                 "cyclic leaf chain",
             ));
         }
-        let page = read_database_page(&mut self.db.pager.borrow_mut(), self.next)?;
+        let page = read_database_page(&mut self.db.pool.borrow_mut(), self.next)?;
         let Node::Leaf(leaf) = Node::decode(&page)? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

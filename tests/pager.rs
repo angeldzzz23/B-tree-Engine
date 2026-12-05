@@ -219,3 +219,48 @@ fn delete_preserves_routing_through_empty_leaves() -> Result<(), btree_engine::D
     );
     Ok(())
 }
+
+#[test]
+fn tiny_buffer_pool_writes_back_evictions_and_flushes() -> Result<(), btree_engine::DbError> {
+    use std::num::NonZeroUsize;
+
+    use btree_engine::Database;
+
+    let directory = TempDir::create()?;
+    let path = directory.0.join("storage.db");
+    let capacity = NonZeroUsize::new(3).unwrap();
+    let mut db = Database::create_with_cache_capacity(&path, capacity)?;
+    for key in 0..1024 {
+        db.put(key, key + 1)?;
+    }
+
+    // Ascending inserts have moved far enough right to evict the original leaf.
+    let mut disk = Pager::open(&path)?;
+    let first_leaf = disk.read_page(PageId(1))?;
+    assert_eq!(
+        u16::from_le_bytes(first_leaf[2..4].try_into().unwrap()),
+        128
+    );
+    drop(disk);
+
+    assert_eq!(db.get(0)?, Some(1));
+    assert!(db.delete(0)?);
+    db.put(512, 7)?;
+    db.flush()?;
+
+    let mut disk = Pager::open(&path)?;
+    let first_leaf = disk.read_page(PageId(1))?;
+    assert_eq!(
+        u16::from_le_bytes(first_leaf[2..4].try_into().unwrap()),
+        127
+    );
+    drop(disk);
+    drop(db);
+
+    let reopened = Database::open_with_cache_capacity(&path, capacity)?;
+    let expected = (1..1024)
+        .map(|key| (key, if key == 512 { 7 } else { key + 1 }))
+        .collect::<Vec<_>>();
+    assert_eq!(reopened.scan(..)?.collect::<Result<Vec<_>, _>>()?, expected);
+    Ok(())
+}
