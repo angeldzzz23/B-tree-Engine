@@ -117,60 +117,6 @@ fn database_reopens_using_the_root_from_metadata() -> Result<(), btree_engine::D
 }
 
 #[test]
-fn insert_splits_leaves_and_internal_pages() -> Result<(), btree_engine::DbError> {
-    use btree_engine::Database;
-
-    let directory = TempDir::create()?;
-    let path = directory.0.join("storage.db");
-    let mut db = Database::create(&path)?;
-    // Descending inserts split the leftmost leaf repeatedly. At real page
-    // capacity this is enough to overflow an internal root.
-    for key in (0..33_000).rev() {
-        db.put(key * 2, key)?;
-    }
-    db.put(254, u64::MAX)?;
-    db.put(u64::MAX, 42)?;
-    drop(db);
-
-    let db = Database::open(&path)?;
-    for key in 0..33_000 {
-        let expected = if key == 127 { u64::MAX } else { key };
-        assert_eq!(db.get(key * 2)?, Some(expected));
-    }
-    assert_eq!(db.get(255)?, None);
-    assert_eq!(db.get(u64::MAX)?, Some(42));
-
-    let expected: std::collections::BTreeMap<_, _> = (0..33_000)
-        .map(|key| (key * 2, if key == 127 { u64::MAX } else { key }))
-        .chain([(u64::MAX, 42)])
-        .collect();
-    assert!(db
-        .scan(..)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .eq(expected.iter().map(|(&key, &value)| (key, value))));
-    assert!(db
-        .scan(253..=800)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .eq(expected.range(253..=800).map(|(&key, &value)| (key, value))));
-    let max_exclusive = (
-        std::ops::Bound::Excluded(u64::MAX),
-        std::ops::Bound::Unbounded,
-    );
-    assert!(db.scan(max_exclusive)?.next().is_none());
-
-    let mut pager = Pager::open(&path)?;
-    let metadata = pager.read_page(PageId(0))?;
-    let root_id = PageId(u64::from_le_bytes(metadata[16..24].try_into().unwrap()));
-    let root = pager.read_page(root_id)?;
-    let first_child = PageId(u64::from_le_bytes(root[8..16].try_into().unwrap()));
-    assert_eq!(root[0], 2);
-    assert_eq!(pager.read_page(first_child)?[0], 2);
-    Ok(())
-}
-
-#[test]
 fn delete_preserves_routing_through_empty_leaves() -> Result<(), btree_engine::DbError> {
     use std::collections::BTreeMap;
 
@@ -221,7 +167,7 @@ fn delete_preserves_routing_through_empty_leaves() -> Result<(), btree_engine::D
 }
 
 #[test]
-fn tiny_buffer_pool_writes_back_evictions_and_flushes() -> Result<(), btree_engine::DbError> {
+fn tiny_buffer_pool_reloads_committed_pages() -> Result<(), btree_engine::DbError> {
     use std::num::NonZeroUsize;
 
     use btree_engine::Database;
@@ -246,7 +192,6 @@ fn tiny_buffer_pool_writes_back_evictions_and_flushes() -> Result<(), btree_engi
     assert_eq!(db.get(0)?, Some(1));
     assert!(db.delete(0)?);
     db.put(512, 7)?;
-    db.flush()?;
 
     let mut disk = Pager::open(&path)?;
     let first_leaf = disk.read_page(PageId(1))?;

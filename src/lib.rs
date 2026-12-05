@@ -2,9 +2,11 @@ mod btree;
 mod buffer;
 mod page;
 pub mod pager;
+mod wal;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
@@ -14,6 +16,7 @@ use btree::{find_leaf, insert, read_database_page};
 use buffer::BufferPool;
 use page::{decode_metadata, encode_leaf, encode_metadata, Node};
 use pager::{PageId, Pager};
+use wal::Wal;
 
 const METADATA_PAGE: PageId = PageId(0);
 const DEFAULT_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -49,6 +52,8 @@ pub struct Database {
     // Reads update the cache even through a shared database reference.
     pool: RefCell<BufferPool>,
     root: PageId,
+    wal: Wal,
+    needs_recovery: bool,
 }
 
 impl Database {
@@ -60,15 +65,26 @@ impl Database {
         path: impl AsRef<Path>,
         capacity: NonZeroUsize,
     ) -> Result<Self, DbError> {
+        let path = path.as_ref();
+        if Wal::path(path).try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "database WAL already exists",
+            )
+            .into());
+        }
         let mut pool = BufferPool::new(Pager::create(path)?, capacity);
+        let mut wal = Wal::open(path)?;
         let metadata = pool.allocate_page()?;
         let root = pool.allocate_page()?;
         pool.write_page(root, &encode_leaf(&[], METADATA_PAGE))?;
         pool.write_page(metadata, &encode_metadata(root))?;
-        pool.flush()?;
+        pool.commit(&mut wal)?;
         Ok(Self {
             pool: RefCell::new(pool),
             root,
+            wal,
+            needs_recovery: false,
         })
     }
 
@@ -80,21 +96,29 @@ impl Database {
         path: impl AsRef<Path>,
         capacity: NonZeroUsize,
     ) -> Result<Self, DbError> {
-        let mut pool = BufferPool::new(Pager::open(path)?, capacity);
+        let path = path.as_ref();
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut wal = Wal::open(path)?;
+        wal.recover(&mut file)?;
+        let mut pool = BufferPool::new(Pager::from_file(file)?, capacity);
         let root = decode_metadata(&read_database_page(&mut pool, METADATA_PAGE)?)?;
         Node::decode(&read_database_page(&mut pool, root)?)?;
         Ok(Self {
             pool: RefCell::new(pool),
             root,
+            wal,
+            needs_recovery: false,
         })
     }
 
-    /// Writes cached changes and syncs the file. Multi-page changes are not yet crash-atomic.
+    /// Syncs the database file. Successful mutations already sync before returning.
     pub fn flush(&mut self) -> Result<(), DbError> {
+        self.check_ready()?;
         Ok(self.pool.get_mut().flush()?)
     }
 
     pub fn get(&self, key: u64) -> Result<Option<u64>, DbError> {
+        self.check_ready()?;
         let leaf = find_leaf(&mut self.pool.borrow_mut(), self.root, key)?.leaf;
         Ok(leaf
             .entries
@@ -104,6 +128,7 @@ impl Database {
     }
 
     pub fn scan(&self, range: impl RangeBounds<u64>) -> Result<Scan<'_>, DbError> {
+        self.check_ready()?;
         let start = range.start_bound().map(|&key| key);
         let key = match start {
             Bound::Included(key) | Bound::Excluded(key) => key,
@@ -130,20 +155,44 @@ impl Database {
     }
 
     pub fn put(&mut self, key: u64, value: u64) -> Result<(), DbError> {
-        self.root = insert(self.pool.get_mut(), self.root, key, value)?;
+        let root = self.mutate(|pool, root| insert(pool, root, key, value))?;
+        self.root = root;
         Ok(())
     }
 
     /// Removes a key and returns whether it was present.
     pub fn delete(&mut self, key: u64) -> Result<bool, DbError> {
-        Ok(btree::delete(self.pool.get_mut(), self.root, key)?)
+        self.mutate(|pool, root| btree::delete(pool, root, key))
     }
-}
 
-impl Drop for Database {
-    fn drop(&mut self) {
-        // Drop cannot report I/O failures. Call flush when the result matters.
-        let _ = self.pool.get_mut().flush();
+    fn mutate<T>(
+        &mut self,
+        operation: impl FnOnce(&mut BufferPool, PageId) -> io::Result<T>,
+    ) -> Result<T, DbError> {
+        self.check_ready()?;
+        let pool = self.pool.get_mut();
+        let result = match operation(pool, self.root) {
+            Ok(result) => result,
+            Err(error) => {
+                pool.discard();
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = pool.commit(&mut self.wal) {
+            // A failed sync or page write can leave a committed WAL to replay.
+            self.needs_recovery = true;
+            return Err(error.into());
+        }
+        Ok(result)
+    }
+
+    fn check_ready(&self) -> io::Result<()> {
+        if self.needs_recovery {
+            return Err(io::Error::other(
+                "reopen the database to recover after a failed commit",
+            ));
+        }
+        Ok(())
     }
 }
 
