@@ -84,3 +84,51 @@ fn rejects_invalid_page_access_and_file_layout() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn database_reopens_using_the_root_from_metadata() -> Result<(), btree_engine::DbError> {
+    use btree_engine::Database;
+
+    let directory = TempDir::create()?;
+    let path = directory.0.join("storage.db");
+    let mut db = Database::create(&path)?;
+    assert_eq!(db.get(42)?, None);
+    db.put(42, 100)?;
+    db.put(12, 250)?;
+    db.put(42, 200)?;
+    drop(db);
+
+    // Relocate the root to check that open follows the on-disk page ID.
+    let mut pager = Pager::open(&path)?;
+    let root = pager.read_page(PageId(1))?;
+    let new_root = pager.allocate_page()?;
+    pager.write_page(new_root, &root)?;
+    pager.write_page(PageId(1), &[0; PAGE_SIZE])?;
+    let mut metadata = pager.read_page(PageId(0))?;
+    metadata[16..24].copy_from_slice(&new_root.0.to_le_bytes());
+    pager.write_page(PageId(0), &metadata)?;
+    drop(pager);
+
+    let reopened = Database::open(&path)?;
+    assert_eq!(reopened.get(12)?, Some(250));
+    assert_eq!(reopened.get(42)?, Some(200));
+    assert_eq!(reopened.get(99)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_full_leaf_can_update_but_cannot_grow() -> Result<(), btree_engine::DbError> {
+    use btree_engine::{Database, DbError};
+
+    let directory = TempDir::create()?;
+    let mut db = Database::create(directory.0.join("storage.db"))?;
+    for key in (0..255).rev() {
+        db.put(key, key)?;
+    }
+
+    assert!(matches!(db.put(255, 255), Err(DbError::PageFull)));
+    db.put(254, u64::MAX)?;
+    assert_eq!(db.get(254)?, Some(u64::MAX));
+    assert_eq!(db.get(255)?, None);
+    Ok(())
+}
