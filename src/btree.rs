@@ -100,6 +100,18 @@ pub(crate) fn insert(pager: &mut Pager, root: PageId, key: u64, value: u64) -> i
     Ok(new_root)
 }
 
+pub(crate) fn delete(pager: &mut Pager, root: PageId, key: u64) -> io::Result<bool> {
+    let LeafPosition { id, mut leaf, .. } = find_leaf(pager, root, key)?;
+    let Ok(index) = leaf.entries.binary_search_by_key(&key, |entry| entry.0) else {
+        return Ok(false);
+    };
+
+    // The parent separator remains the lower boundary of this leaf's range.
+    leaf.entries.remove(index);
+    pager.write_page(id, &encode_leaf(&leaf.entries, leaf.next))?;
+    Ok(true)
+}
+
 pub(crate) fn read_database_page(pager: &mut Pager, id: PageId) -> io::Result<Page> {
     pager.read_page(id).map_err(|error| {
         if error.kind() == io::ErrorKind::InvalidInput {

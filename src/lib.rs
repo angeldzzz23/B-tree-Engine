@@ -110,6 +110,11 @@ impl Database {
         self.root = insert(self.pager.get_mut(), self.root, key, value)?;
         Ok(())
     }
+
+    /// Removes a key and returns whether it was present.
+    pub fn delete(&mut self, key: u64) -> Result<bool, DbError> {
+        Ok(btree::delete(self.pager.get_mut(), self.root, key)?)
+    }
 }
 
 /// Iterates over a key range in ascending order.

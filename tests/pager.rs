@@ -169,3 +169,53 @@ fn insert_splits_leaves_and_internal_pages() -> Result<(), btree_engine::DbError
     assert_eq!(pager.read_page(first_child)?[0], 2);
     Ok(())
 }
+
+#[test]
+fn delete_preserves_routing_through_empty_leaves() -> Result<(), btree_engine::DbError> {
+    use std::collections::BTreeMap;
+
+    use btree_engine::Database;
+
+    let directory = TempDir::create()?;
+    let path = directory.0.join("storage.db");
+    let mut db = Database::create(&path)?;
+    let mut expected = BTreeMap::new();
+    for key in 0..384 {
+        db.put(key, key * 2)?;
+        expected.insert(key, key * 2);
+    }
+
+    // Ascending inserts produce boundaries at 128 and 256.
+    for key in 128..256 {
+        assert_eq!(db.delete(key)?, expected.remove(&key).is_some());
+        assert_eq!(db.get(key)?, None);
+    }
+    assert!(!db.delete(128)?);
+    assert!(!db.delete(u64::MAX)?);
+    drop(db);
+
+    let mut db = Database::open(&path)?;
+    assert_eq!(
+        db.scan(127..=256)?.collect::<Result<Vec<_>, _>>()?,
+        expected
+            .range(127..=256)
+            .map(|(&key, &value)| (key, value))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(db.scan(128..)?.next().transpose()?, Some((256, 512)));
+
+    for (key, value) in [(128, 1), (200, 2), (256, 3)] {
+        db.put(key, value)?;
+        expected.insert(key, value);
+    }
+    drop(db);
+
+    let db = Database::open(&path)?;
+    assert_eq!(db.get(128)?, Some(1));
+    assert_eq!(db.get(200)?, Some(2));
+    assert_eq!(
+        db.scan(..)?.collect::<Result<Vec<_>, _>>()?,
+        expected.into_iter().collect::<Vec<_>>()
+    );
+    Ok(())
+}
