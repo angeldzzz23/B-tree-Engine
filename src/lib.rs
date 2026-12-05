@@ -1,11 +1,15 @@
+mod btree;
 mod page;
 pub mod pager;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io;
+use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 
-use page::{decode_leaf, decode_metadata, encode_leaf, encode_metadata, LEAF_CAPACITY};
+use btree::{find_leaf, insert, read_database_page};
+use page::{decode_metadata, encode_leaf, encode_metadata, Node};
 use pager::{PageId, Pager};
 
 const METADATA_PAGE: PageId = PageId(0);
@@ -13,7 +17,6 @@ const METADATA_PAGE: PageId = PageId(0);
 #[derive(Debug)]
 pub enum DbError {
     Io(io::Error),
-    PageFull,
 }
 
 impl From<io::Error> for DbError {
@@ -26,7 +29,6 @@ impl std::fmt::Display for DbError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => error.fmt(formatter),
-            Self::PageFull => formatter.write_str("root leaf is full"),
         }
     }
 }
@@ -35,7 +37,6 @@ impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::PageFull => None,
         }
     }
 }
@@ -51,7 +52,7 @@ impl Database {
         let mut pager = Pager::create(path)?;
         let metadata = pager.allocate_page()?;
         let root = pager.allocate_page()?;
-        pager.write_page(root, &encode_leaf(&[]))?;
+        pager.write_page(root, &encode_leaf(&[], METADATA_PAGE))?;
         pager.write_page(metadata, &encode_metadata(root))?;
         pager.sync()?;
         Ok(Self {
@@ -63,7 +64,7 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let mut pager = Pager::open(path)?;
         let root = decode_metadata(&read_database_page(&mut pager, METADATA_PAGE)?)?;
-        decode_leaf(&read_database_page(&mut pager, root)?)?;
+        Node::decode(&read_database_page(&mut pager, root)?)?;
         Ok(Self {
             pager: RefCell::new(pager),
             root,
@@ -71,33 +72,94 @@ impl Database {
     }
 
     pub fn get(&self, key: u64) -> Result<Option<u64>, DbError> {
-        let page = self.pager.borrow_mut().read_page(self.root)?;
-        let entries = decode_leaf(&page)?;
-        Ok(entries
+        let leaf = find_leaf(&mut self.pager.borrow_mut(), self.root, key)?.leaf;
+        Ok(leaf
+            .entries
             .binary_search_by_key(&key, |entry| entry.0)
             .ok()
-            .map(|index| entries[index].1))
+            .map(|index| leaf.entries[index].1))
+    }
+
+    pub fn scan(&self, range: impl RangeBounds<u64>) -> Result<Scan<'_>, DbError> {
+        let start = range.start_bound().map(|&key| key);
+        let key = match start {
+            Bound::Included(key) | Bound::Excluded(key) => key,
+            Bound::Unbounded => u64::MIN,
+        };
+        let position = find_leaf(&mut self.pager.borrow_mut(), self.root, key)?;
+        let index = position.leaf.entries.partition_point(|entry| match start {
+            Bound::Included(key) => entry.0 < key,
+            Bound::Excluded(key) => entry.0 <= key,
+            Bound::Unbounded => false,
+        });
+        let mut entries = position.leaf.entries.into_iter();
+        for _ in 0..index {
+            entries.next();
+        }
+        Ok(Scan {
+            db: self,
+            entries,
+            next: position.leaf.next,
+            end: range.end_bound().map(|&key| key),
+            visited: HashSet::from([position.id]),
+            finished: false,
+        })
     }
 
     pub fn put(&mut self, key: u64, value: u64) -> Result<(), DbError> {
-        let pager = self.pager.get_mut();
-        let mut entries = decode_leaf(&pager.read_page(self.root)?)?;
-        match entries.binary_search_by_key(&key, |entry| entry.0) {
-            Ok(index) => entries[index].1 = value,
-            Err(_) if entries.len() == LEAF_CAPACITY => return Err(DbError::PageFull),
-            Err(index) => entries.insert(index, (key, value)),
-        }
-        pager.write_page(self.root, &encode_leaf(&entries))?;
+        self.root = insert(self.pager.get_mut(), self.root, key, value)?;
         Ok(())
     }
 }
 
-fn read_database_page(pager: &mut Pager, id: PageId) -> io::Result<pager::Page> {
-    pager.read_page(id).map_err(|error| {
-        if error.kind() == io::ErrorKind::InvalidInput {
-            io::Error::new(io::ErrorKind::InvalidData, error)
-        } else {
-            error
+/// Iterates over a key range in ascending order.
+pub struct Scan<'a> {
+    db: &'a Database,
+    entries: std::vec::IntoIter<(u64, u64)>,
+    next: PageId,
+    end: Bound<u64>,
+    visited: HashSet<PageId>,
+    finished: bool,
+}
+
+impl Scan<'_> {
+    fn read_next_leaf(&mut self) -> io::Result<()> {
+        if !self.visited.insert(self.next) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cyclic leaf chain",
+            ));
         }
-    })
+        let page = read_database_page(&mut self.db.pager.borrow_mut(), self.next)?;
+        let Node::Leaf(leaf) = Node::decode(&page)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a leaf in scan",
+            ));
+        };
+        self.next = leaf.next;
+        self.entries = leaf.entries.into_iter();
+        Ok(())
+    }
+}
+
+impl Iterator for Scan<'_> {
+    type Item = Result<(u64, u64), DbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.finished {
+            if let Some(entry) = self.entries.next() {
+                if (Bound::Unbounded, self.end).contains(&entry.0) {
+                    return Some(Ok(entry));
+                }
+                self.finished = true;
+            } else if self.next == METADATA_PAGE {
+                self.finished = true;
+            } else if let Err(error) = self.read_next_leaf() {
+                self.finished = true;
+                return Some(Err(error.into()));
+            }
+        }
+        None
+    }
 }
